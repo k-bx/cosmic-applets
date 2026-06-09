@@ -401,13 +401,15 @@ impl CaptureData {
             .unwrap();
         self.conn.flush().unwrap();
 
-        let Some(mut guard) =
-            session.wait_while_timeout(SCREENCOPY_TIMEOUT, |data| data.formats.is_none())
-        else {
-            tracing::warn!("Timed out waiting for screencopy formats");
-            return None;
+        let formats = {
+            let Some(mut guard) =
+                session.wait_while_timeout(SCREENCOPY_TIMEOUT, |data| data.formats.is_none())
+            else {
+                tracing::warn!("Timed out waiting for screencopy formats");
+                return None;
+            };
+            guard.formats.take().unwrap()
         };
-        let formats = guard.formats.take().unwrap();
         let (width, height) = formats.buffer_size;
 
         if width == 0 || height == 0 {
