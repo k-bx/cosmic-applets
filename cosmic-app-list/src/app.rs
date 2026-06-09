@@ -45,7 +45,6 @@ use cosmic::{
     widget::{
         DndDestination, Image, button, container, divider, dnd_source,
         icon::{self, from_name},
-        image::Handle,
         rectangle_tracker::{RectangleTracker, RectangleUpdate, rectangle_tracker_subscription},
         svg, text,
     },
@@ -57,7 +56,7 @@ use cosmic::{
 use cosmic_app_list_config::{APP_ID, AppListConfig};
 use cosmic_protocols::toplevel_info::v1::client::zcosmic_toplevel_handle_v1::State;
 use futures::future::pending;
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::{borrow::Cow, path::PathBuf, rc::Rc, str::FromStr, time::Duration};
 use switcheroo_control::Gpu;
 use tokio::time::sleep;
@@ -364,6 +363,7 @@ struct CosmicAppList {
     dnd_source: Option<(window::Id, DockItem, DndAction, Option<usize>)>,
     config: AppListConfig,
     wayland_sender: Option<Sender<WaylandRequest>>,
+    pending_screencopies: FxHashSet<ExtForeignToplevelHandleV1>,
     seat: Option<WlSeat>,
     rectangle_tracker: Option<RectangleTracker<DockItemId>>,
     rectangles: FxHashMap<DockItemId, iced::Rectangle>,
@@ -489,13 +489,9 @@ fn toplevel_button<'a>(
     let border = 1.0;
     let preview = column![
         container(if let Some(img) = img {
-            Element::from(Image::new(Handle::from_rgba(
-                img.width,
-                img.height,
-                img.img.clone(),
-            )))
+            Element::from(Image::new(img.handle.clone()))
         } else {
-            Image::new(Handle::from_rgba(1, 1, [0u8, 0u8, 0u8, 255u8].as_slice())).into()
+            horizontal_space().into()
         })
         .class(Container::custom(move |theme| container::Style {
             border: Border {
@@ -842,6 +838,20 @@ impl CosmicAppList {
     fn is_hovered(&self, handle: &ExtForeignToplevelHandleV1) -> bool {
         self.hovered_toplevel.as_ref() == Some(handle)
     }
+
+    fn request_screencopy(&mut self, handle: &ExtForeignToplevelHandleV1) {
+        let Some(tx) = self.wayland_sender.as_ref() else {
+            return;
+        };
+
+        if !self.pending_screencopies.insert(handle.clone()) {
+            return;
+        }
+
+        if tx.send(WaylandRequest::Screencopy(handle.clone())).is_err() {
+            self.pending_screencopies.remove(handle);
+        }
+    }
 }
 
 impl cosmic::Application for CosmicAppList {
@@ -967,10 +977,10 @@ impl cosmic::Application for CosmicAppList {
                     .chain(self.pinned_list.iter())
                     .find(|t| t.id == id)
                 {
-                    for (info, _) in &toplevel_group.toplevels {
-                        if let Some(tx) = self.wayland_sender.as_ref() {
-                            let _ =
-                                tx.send(WaylandRequest::Screencopy(info.foreign_toplevel.clone()));
+                    let toplevel_group = toplevel_group.clone();
+                    for (info, img) in &toplevel_group.toplevels {
+                        if img.is_none() {
+                            self.request_screencopy(&info.foreign_toplevel);
                         }
                     }
 
@@ -982,7 +992,7 @@ impl cosmic::Application for CosmicAppList {
                     self.popup = Some(Popup {
                         parent: parent_window_id,
                         id: new_id,
-                        dock_item: toplevel_group.clone(),
+                        dock_item: toplevel_group,
                         popup_type: PopupType::ToplevelList,
                     });
 
@@ -1294,6 +1304,17 @@ impl cosmic::Application for CosmicAppList {
                         self.wayland_sender.replace(tx);
                     }
                     WaylandUpdate::Image(handle, img) => {
+                        self.pending_screencopies.remove(&handle);
+                        if let Some(popup) = &mut self.popup
+                            && popup.popup_type == PopupType::ToplevelList
+                            && let Some((_, handle_img)) = popup
+                                .dock_item
+                                .toplevels
+                                .iter_mut()
+                                .find(|(info, _)| info.foreign_toplevel == handle)
+                        {
+                            *handle_img = Some(img.clone());
+                        }
                         'img_update: for x in self
                             .active_list
                             .iter_mut()
@@ -1309,7 +1330,12 @@ impl cosmic::Application for CosmicAppList {
                             }
                         }
                     }
+                    WaylandUpdate::ImageFailed(handle) => {
+                        self.pending_screencopies.remove(&handle);
+                    }
                     WaylandUpdate::Finished => {
+                        self.pending_screencopies.clear();
+                        self.hovered_toplevel = None;
                         for t in &mut self.pinned_list {
                             t.toplevels.clear();
                         }
@@ -1361,6 +1387,10 @@ impl cosmic::Application for CosmicAppList {
                             }
                         }
                         ToplevelUpdate::Remove(handle) => {
+                            self.pending_screencopies.remove(&handle);
+                            if self.hovered_toplevel.as_ref() == Some(&handle) {
+                                self.hovered_toplevel = None;
+                            }
                             for t in self
                                 .active_list
                                 .iter_mut()

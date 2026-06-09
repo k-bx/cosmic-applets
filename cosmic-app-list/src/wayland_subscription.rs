@@ -12,10 +12,9 @@ use cctk::{
     },
 };
 use cosmic::{
-    iced::core::Bytes,
     iced::{self, Subscription, stream},
+    widget::image::Handle,
 };
-use image::EncodableLayout;
 
 use futures::{
     SinkExt, StreamExt,
@@ -49,9 +48,7 @@ pub enum State {
 
 #[derive(Debug, Clone)]
 pub struct WaylandImage {
-    pub img: Bytes,
-    pub width: u32,
-    pub height: u32,
+    pub handle: Handle,
 }
 
 impl WaylandImage {
@@ -60,16 +57,8 @@ impl WaylandImage {
         let height = img.height();
 
         Self {
-            img: Bytes::from_owner(img.into_vec()),
-            width,
-            height,
+            handle: Handle::from_rgba(width, height, img.into_vec()),
         }
-    }
-}
-
-impl AsRef<[u8]> for WaylandImage {
-    fn as_ref(&self) -> &[u8] {
-        self.img.as_bytes()
     }
 }
 
@@ -120,6 +109,7 @@ pub enum WaylandUpdate {
         terminal: bool,
     },
     Image(ExtForeignToplevelHandleV1, WaylandImage),
+    ImageFailed(ExtForeignToplevelHandleV1),
 }
 
 #[derive(Clone, Debug)]

@@ -10,6 +10,7 @@ use std::{
         unix::net::UnixStream,
     },
     sync::{Arc, Condvar, Mutex, MutexGuard},
+    time::Duration,
 };
 
 use cctk::{
@@ -273,6 +274,8 @@ impl ToplevelInfoHandler for AppData {
 
 // Screencopy handling
 
+const SCREENCOPY_TIMEOUT: Duration = Duration::from_secs(5);
+
 #[derive(Default)]
 struct SessionInner {
     formats: Option<Formats>,
@@ -307,13 +310,21 @@ impl Session {
         self.condvar.notify_all();
     }
 
-    fn wait_while<F: FnMut(&SessionInner) -> bool>(
+    fn wait_while_timeout<F: FnMut(&SessionInner) -> bool>(
         &self,
+        timeout: Duration,
         mut f: F,
-    ) -> MutexGuard<'_, SessionInner> {
-        self.condvar
-            .wait_while(self.inner.lock().unwrap(), |data| f(data))
-            .unwrap()
+    ) -> Option<MutexGuard<'_, SessionInner>> {
+        let (guard, result) = self
+            .condvar
+            .wait_timeout_while(self.inner.lock().unwrap(), timeout, |data| f(data))
+            .unwrap();
+
+        if result.timed_out() && f(&guard) {
+            None
+        } else {
+            Some(guard)
+        }
     }
 }
 
@@ -390,11 +401,13 @@ impl CaptureData {
             .unwrap();
         self.conn.flush().unwrap();
 
-        let formats = session
-            .wait_while(|data| data.formats.is_none())
-            .formats
-            .take()
-            .unwrap();
+        let Some(mut guard) =
+            session.wait_while_timeout(SCREENCOPY_TIMEOUT, |data| data.formats.is_none())
+        else {
+            tracing::warn!("Timed out waiting for screencopy formats");
+            return None;
+        };
+        let formats = guard.formats.take().unwrap();
         let (width, height) = formats.buffer_size;
 
         if width == 0 || height == 0 {
@@ -413,7 +426,9 @@ impl CaptureData {
             if len != buf_len {
                 return None;
             }
-        } else if let Err(_err) = rustix::fs::ftruncate(&fd, buf_len.into()) {
+        } else if let Err(err) = rustix::fs::ftruncate(&fd, buf_len.into()) {
+            tracing::error!("Failed to resize screencopy memfd: {err:?}");
+            return None;
         }
         let pool = self
             .wl_shm
@@ -440,11 +455,15 @@ impl CaptureData {
         self.conn.flush().unwrap();
 
         // TODO: wait for server to release buffer?
-        let res = session
-            .wait_while(|data| data.res.is_none())
-            .res
-            .take()
-            .unwrap();
+        let Some(mut guard) =
+            session.wait_while_timeout(SCREENCOPY_TIMEOUT, |data| data.res.is_none())
+        else {
+            tracing::warn!("Timed out waiting for screencopy frame");
+            pool.destroy();
+            buffer.destroy();
+            return None;
+        };
+        let res = guard.res.take().unwrap();
         pool.destroy();
         buffer.destroy();
 
@@ -472,6 +491,10 @@ impl<T: AsFd> ShmImage<T> {
     }
 }
 
+fn send_image_failed(tx: &UnboundedSender<WaylandUpdate>, handle: &ExtForeignToplevelHandleV1) {
+    let _ = tx.unbounded_send(WaylandUpdate::ImageFailed(handle.clone()));
+}
+
 impl AppData {
     fn cosmic_toplevel(
         &self,
@@ -495,6 +518,7 @@ impl AppData {
             let name = c"app-list-screencopy";
             let Ok(fd) = rustix::fs::memfd_create(name, rustix::fs::MemfdFlags::CLOEXEC) else {
                 tracing::error!("Failed to get fd for capture");
+                send_image_failed(&tx, &handle);
                 return;
             };
 
@@ -503,6 +527,7 @@ impl AppData {
             if let Some(img) = img {
                 let Ok(img) = img.image() else {
                     tracing::error!("Failed to get RgbaImage");
+                    send_image_failed(&tx, &handle);
                     return;
                 };
 
@@ -525,12 +550,13 @@ impl AppData {
                 };
 
                 if let Err(err) =
-                    tx.unbounded_send(WaylandUpdate::Image(handle, WaylandImage::new(img)))
+                    tx.unbounded_send(WaylandUpdate::Image(handle.clone(), WaylandImage::new(img)))
                 {
                     tracing::error!("Failed to send image event to subscription {err:?}");
                 }
             } else {
                 tracing::error!("Failed to capture image");
+                send_image_failed(&tx, &handle);
             }
         });
     }
