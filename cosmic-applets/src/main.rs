@@ -4,6 +4,8 @@
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 fn main() -> cosmic::iced::Result {
+    limit_glibc_malloc_arenas();
+
     tracing_subscriber::fmt().with_env_filter("warn").init();
     let _ = tracing_log::LogTracer::init();
 
@@ -35,3 +37,15 @@ fn main() -> cosmic::iced::Result {
         _ => Ok(()),
     }
 }
+
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+fn limit_glibc_malloc_arenas() {
+    // glibc may reserve one 64 MiB arena per active thread, which inflates VmSize
+    // for small applets even though those pages are not resident.
+    unsafe {
+        let _ = libc::mallopt(libc::M_ARENA_MAX, 2);
+    }
+}
+
+#[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+fn limit_glibc_malloc_arenas() {}
